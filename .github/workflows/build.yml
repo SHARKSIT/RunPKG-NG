@@ -1,0 +1,452 @@
+name: Build RunPKG-NG
+
+# Every 30 minutes the workflow looks at the latest commit of the two
+# component forks. If the combination of commits has not been released yet,
+# both components are built from source, patched (NoNotify, and the
+# /data/homebrew/backports lookup for BackPork), bundled into RunPKG-NG.elf
+# and published as a GitHub Release.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if a release for these exact component commits already exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runpkg-ng-build
+  cancel-in-progress: false
+
+env:
+  KSTUFF_REPO: SHARKSIT/kstuff-ng
+  KSTUFF_UPSTREAM_REPO: EchoStretch/kstuff-ng
+  BACKPORK_REPO: SHARKSIT/BackPork
+  BACKPORK_UPSTREAM_REPO: EchoStretch/BackPork
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. Decide whether a new build is needed
+  # ------------------------------------------------------------------
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.resolve.outputs.build }}
+      kstuff_sha: ${{ steps.resolve.outputs.kstuff_sha }}
+      bp_sha: ${{ steps.resolve.outputs.bp_sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve the latest component commits
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          kstuff_branch="$(gh api "repos/${KSTUFF_REPO}" --jq .default_branch)"
+          bp_branch="$(gh api "repos/${BACKPORK_REPO}" --jq .default_branch)"
+          kstuff_sha="$(gh api "repos/${KSTUFF_REPO}/commits/${kstuff_branch}" --jq .sha)"
+          bp_sha="$(gh api "repos/${BACKPORK_REPO}/commits/${bp_branch}" --jq .sha)"
+          tag="build-k${kstuff_sha:0:7}-b${bp_sha:0:7}"
+          build=true
+          if [ "${FORCE:-false}" != "true" ] \
+             && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+          fi
+          {
+            echo "kstuff_sha=${kstuff_sha}"
+            echo "bp_sha=${bp_sha}"
+            echo "tag=${tag}"
+            echo "build=${build}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Component commits"
+            echo "- kstuff-ng (${KSTUFF_REPO}@${kstuff_branch}): \`${kstuff_sha}\`"
+            echo "- BackPork (${BACKPORK_REPO}@${bp_branch}): \`${bp_sha}\`"
+            echo "- release tag: \`${tag}\` -> build needed: **${build}**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------
+  # 2a. Kstuff-NG  (recipe taken from kstuff-ng/.github/workflows/build.yml)
+  # ------------------------------------------------------------------
+  kstuff:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out RunPKG-NG (tools)
+        uses: actions/checkout@v4
+
+      - name: Check out kstuff-ng
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KSTUFF_REPO }}
+          ref: ${{ needs.check.outputs.kstuff_sha }}
+          path: src/kstuff-ng
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Check whether the upstream build recipe changed
+        run: |
+          python3 tools/check_recipe_drift.py --lock recipes.lock.json \
+            --key "kstuff-ng:.github/workflows/build.yml" \
+            --file src/kstuff-ng/.github/workflows/build.yml
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils clang-18 lld-18 llvm-18 nasm yasm unzip
+
+      - name: Resolve latest PS5 Payload SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/ps5-payload-dev/sdk/releases/latest > "$RUNNER_TEMP/sdk-release.json"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'sdk-release.json'), encoding='utf-8') as source:
+              release = json.load(source)
+          assets = [asset for asset in release['assets'] if asset['name'] == 'ps5-payload-sdk.zip']
+          if len(assets) != 1:
+              raise SystemExit('latest SDK release must contain exactly one ps5-payload-sdk.zip')
+          asset = assets[0]
+          url = asset['browser_download_url']
+          digest = asset.get('digest') or ''
+          if not url.startswith('https://github.com/ps5-payload-dev/sdk/releases/download/'):
+              raise SystemExit('unexpected SDK asset URL')
+          if not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest):
+              raise SystemExit('latest SDK asset has no SHA-256 digest')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write(f'SDK_URL={url}\nSDK_SHA256={digest[7:]}\n')
+          print(f"PS5 Payload SDK: {release['tag_name']}")
+          PY
+
+      - name: Install latest PS5 Payload SDK
+        run: |
+          curl --fail --location --retry 3 "$SDK_URL" -o "$RUNNER_TEMP/ps5-payload-sdk.zip"
+          printf '%s  %s\n' "$SDK_SHA256" "$RUNNER_TEMP/ps5-payload-sdk.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/ps5-payload-sdk.zip" -d "$RUNNER_TEMP"
+          test -f "$RUNNER_TEMP/ps5-payload-sdk/toolchain/prospero.mk"
+          echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Build SQLite 3.46.1 for PS5
+        env:
+          SQLITE_URL: https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip
+          SQLITE_SHA256: 77823cb110929c2bcb0f5d48e4833b5c59a8a6e40cdea3936b99e199dbbe5784
+        run: |
+          curl --fail --location --retry 3 "$SQLITE_URL" -o "$RUNNER_TEMP/sqlite.zip"
+          printf '%s  %s\n' "$SQLITE_SHA256" "$RUNNER_TEMP/sqlite.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/sqlite.zip" -d "$RUNNER_TEMP"
+          sqlite_src="$RUNNER_TEMP/sqlite-amalgamation-3460100"
+          "$PS5_PAYLOAD_SDK/bin/prospero-clang" -O2 -fPIC \
+            -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION \
+            -c "$sqlite_src/sqlite3.c" -o "$RUNNER_TEMP/sqlite3.o"
+          mkdir -p "$PS5_PAYLOAD_SDK/target/user/homebrew/lib"
+          "$PS5_PAYLOAD_SDK/bin/prospero-ar" rcs \
+            "$PS5_PAYLOAD_SDK/target/user/homebrew/lib/libsqlite3.a" "$RUNNER_TEMP/sqlite3.o"
+          cp "$sqlite_src/sqlite3.h" "$PS5_PAYLOAD_SDK/target/include/sqlite3.h"
+
+      - name: Verify crypto submodules
+        working-directory: src/kstuff-ng
+        run: |
+          git submodule status --recursive
+          test -f module/BearSSL/src/ssl/ssl_engine.c
+          test -f module/isa-l_crypto/include/isa-l_crypto/aes_xts.h
+
+      - name: Read the Kstuff-NG version
+        id: version
+        working-directory: src/kstuff-ng
+        run: |
+          version="$(grep -oE 'Welcome To Kstuff NG [0-9][0-9A-Za-z._-]*' src/core/core_main.c | head -1 | sed 's/^Welcome To Kstuff NG //')"
+          if [ -z "$version" ]; then version="$(git rev-parse --short=7 HEAD)"; fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Kstuff-NG version: ${version}"
+
+      - name: Apply NoNotify patch
+        run: python3 tools/nonotify.py kstuff-ng src/kstuff-ng
+
+      - name: Build payload
+        working-directory: src/kstuff-ng
+        run: make -j"$(nproc)"
+
+      - name: Package payload
+        run: |
+          test -s src/kstuff-ng/kstuff.elf
+          readelf -h src/kstuff-ng/kstuff.elf | grep -q 'ELF64'
+          mkdir -p dist
+          cp src/kstuff-ng/kstuff.elf dist/kstuff.elf
+          (cd dist && sha256sum kstuff.elf > kstuff.elf.sha256)
+          python3 tools/collect_licenses.py kstuff-ng src/kstuff-ng dist/licenses
+
+      - name: Save build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kstuff-ng
+          path: |
+            dist/kstuff.elf
+            dist/kstuff.elf.sha256
+            dist/licenses
+          if-no-files-found: error
+          retention-days: 14
+
+  # ------------------------------------------------------------------
+  # 2b. BackPork  (build: README of the project -> PS5 Payload SDK + make)
+  # ------------------------------------------------------------------
+  backpork:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out RunPKG-NG (tools)
+        uses: actions/checkout@v4
+
+      - name: Check out BackPork
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.BACKPORK_REPO }}
+          ref: ${{ needs.check.outputs.bp_sha }}
+          path: src/BackPork
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils clang-18 lld-18 llvm-18 unzip
+
+      - name: Resolve latest PS5 Payload SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/ps5-payload-dev/sdk/releases/latest > "$RUNNER_TEMP/sdk-release.json"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'sdk-release.json'), encoding='utf-8') as source:
+              release = json.load(source)
+          assets = [asset for asset in release['assets'] if asset['name'] == 'ps5-payload-sdk.zip']
+          if len(assets) != 1:
+              raise SystemExit('latest SDK release must contain exactly one ps5-payload-sdk.zip')
+          asset = assets[0]
+          url = asset['browser_download_url']
+          digest = asset.get('digest') or ''
+          if not url.startswith('https://github.com/ps5-payload-dev/sdk/releases/download/'):
+              raise SystemExit('unexpected SDK asset URL')
+          if not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest):
+              raise SystemExit('latest SDK asset has no SHA-256 digest')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write(f'SDK_URL={url}\nSDK_SHA256={digest[7:]}\n')
+          print(f"PS5 Payload SDK: {release['tag_name']}")
+          PY
+
+      - name: Install latest PS5 Payload SDK
+        run: |
+          curl --fail --location --retry 3 "$SDK_URL" -o "$RUNNER_TEMP/ps5-payload-sdk.zip"
+          printf '%s  %s\n' "$SDK_SHA256" "$RUNNER_TEMP/ps5-payload-sdk.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/ps5-payload-sdk.zip" -d "$RUNNER_TEMP"
+          test -f "$RUNNER_TEMP/ps5-payload-sdk/toolchain/prospero.mk"
+          echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Normalise line endings of the BackPork sources
+        # BackPork is published with Windows (CRLF) line endings. Only the
+        # temporary checkout is converted, so that make and the patch
+        # scripts see plain LF files.
+        working-directory: src/BackPork
+        run: |
+          sed -i 's/\r$//' main.c Makefile
+          file main.c Makefile || true
+
+      - name: Read the BackPork version
+        id: version
+        working-directory: src/BackPork
+        run: |
+          version="$(grep -oE 'Welcome To BackPork [0-9][0-9A-Za-z._-]*' main.c | head -1 | sed 's/^Welcome To BackPork //')"
+          if [ -z "$version" ]; then version="$(git rev-parse --short=7 HEAD)"; fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "BackPork version: ${version}"
+
+      - name: Test the BackPork patches (syntax and behaviour on the host)
+        run: |
+          sudo apt-get install -y --no-install-recommends gcc
+          python3 tests/test_backpork_patches.py src/BackPork
+          python3 tests/behavior_test.py src/BackPork
+
+      - name: Apply NoNotify patch
+        run: python3 tools/nonotify.py backpork src/BackPork
+
+      - name: Apply backports patch
+        run: python3 tools/backports.py src/BackPork
+
+      - name: Build payload
+        working-directory: src/BackPork
+        run: make
+
+      - name: Package payload
+        run: |
+          test -s src/BackPork/ps5-backpork.elf
+          readelf -h src/BackPork/ps5-backpork.elf | grep -q 'ELF64'
+          mkdir -p dist
+          cp src/BackPork/ps5-backpork.elf dist/ps5-backpork.elf
+          (cd dist && sha256sum ps5-backpork.elf > ps5-backpork.elf.sha256)
+          python3 tools/collect_licenses.py BackPork src/BackPork dist/licenses
+
+      - name: Save build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backpork
+          path: |
+            dist/ps5-backpork.elf
+            dist/ps5-backpork.elf.sha256
+            dist/licenses
+          if-no-files-found: error
+          retention-days: 14
+
+  # ------------------------------------------------------------------
+  # 3. Bundle both payloads and publish the release
+  # ------------------------------------------------------------------
+  bundle:
+    needs: [check, kstuff, backpork]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Check out RunPKG-NG
+        uses: actions/checkout@v4
+
+      - name: Download Kstuff-NG
+        uses: actions/download-artifact@v4
+        with:
+          name: kstuff-ng
+          path: launcher/build/kstuff
+
+      - name: Download BackPork
+        uses: actions/download-artifact@v4
+        with:
+          name: backpork
+          path: launcher/build/backpork
+
+      - name: Verify the downloaded payloads
+        working-directory: launcher/build
+        run: |
+          (cd kstuff && sha256sum --check kstuff.elf.sha256)
+          (cd backpork && sha256sum --check ps5-backpork.elf.sha256)
+          cp kstuff/kstuff.elf kstuff.elf
+          cp backpork/ps5-backpork.elf ps5-backpork.elf
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils clang-18 lld-18 llvm-18 unzip
+
+      - name: Resolve latest PS5 Payload SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/ps5-payload-dev/sdk/releases/latest > "$RUNNER_TEMP/sdk-release.json"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'sdk-release.json'), encoding='utf-8') as source:
+              release = json.load(source)
+          assets = [asset for asset in release['assets'] if asset['name'] == 'ps5-payload-sdk.zip']
+          if len(assets) != 1:
+              raise SystemExit('latest SDK release must contain exactly one ps5-payload-sdk.zip')
+          asset = assets[0]
+          url = asset['browser_download_url']
+          digest = asset.get('digest') or ''
+          if not url.startswith('https://github.com/ps5-payload-dev/sdk/releases/download/'):
+              raise SystemExit('unexpected SDK asset URL')
+          if not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest):
+              raise SystemExit('latest SDK asset has no SHA-256 digest')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write(f'SDK_URL={url}\nSDK_SHA256={digest[7:]}\n')
+          print(f"PS5 Payload SDK: {release['tag_name']}")
+          PY
+
+      - name: Install latest PS5 Payload SDK
+        run: |
+          curl --fail --location --retry 3 "$SDK_URL" -o "$RUNNER_TEMP/ps5-payload-sdk.zip"
+          printf '%s  %s\n' "$SDK_SHA256" "$RUNNER_TEMP/ps5-payload-sdk.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/ps5-payload-sdk.zip" -d "$RUNNER_TEMP"
+          test -f "$RUNNER_TEMP/ps5-payload-sdk/toolchain/prospero.mk"
+          echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Test the launcher protocol (host build, fake ELF loader)
+        run: python3 tests/loopback_test.py
+
+      - name: Build RunPKG-NG launcher
+        run: |
+          make -C launcher clean
+          make -C launcher KSTUFF_ELF=build/kstuff.elf BACKPORK_ELF=build/ps5-backpork.elf
+
+      - name: Verify the bundle
+        run: |
+          readelf -h launcher/RunPKG-NG.elf | grep -q 'ELF64'
+          python3 tools/verify_bundle.py launcher/RunPKG-NG.elf \
+            launcher/build/kstuff.elf launcher/build/ps5-backpork.elf
+
+      - name: Prepare release files
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          KSTUFF_SHA: ${{ needs.check.outputs.kstuff_sha }}
+          BP_SHA: ${{ needs.check.outputs.bp_sha }}
+          KSTUFF_VERSION: ${{ needs.kstuff.outputs.version }}
+          BP_VERSION: ${{ needs.backpork.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/licenses
+          cp launcher/RunPKG-NG.elf dist/RunPKG-NG.elf
+          (cd dist && sha256sum RunPKG-NG.elf > RunPKG-NG.elf.sha256)
+          cp -r launcher/build/kstuff/licenses/. dist/licenses/
+          cp -r launcher/build/backpork/licenses/. dist/licenses/
+          mkdir -p dist/licenses/RunPKG-NG
+          cp LICENSE CREDITS.md dist/licenses/RunPKG-NG/
+          (cd dist && zip -9 -r RunPKG-NG-licenses.zip licenses)
+          python3 tools/release_notes.py \
+            --elf dist/RunPKG-NG.elf --tag "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --kstuff-repo "$KSTUFF_REPO" --kstuff-upstream "$KSTUFF_UPSTREAM_REPO" \
+            --kstuff-version "$KSTUFF_VERSION" --kstuff-commit "$KSTUFF_SHA" \
+            --bp-repo "$BACKPORK_REPO" --bp-upstream "$BACKPORK_UPSTREAM_REPO" \
+            --bp-version "$BP_VERSION" --bp-commit "$BP_SHA" \
+            --out-notes dist/notes.md --out-json dist/BUILD-INFO.json
+          cat dist/notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          KSTUFF_VERSION: ${{ needs.kstuff.outputs.version }}
+          BP_VERSION: ${{ needs.backpork.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # only reachable with the "force" input
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+          gh release create "$TAG" \
+            dist/RunPKG-NG.elf dist/RunPKG-NG.elf.sha256 \
+            dist/BUILD-INFO.json dist/RunPKG-NG-licenses.zip \
+            --target "$GITHUB_SHA" \
+            --title "RunPKG-NG - Kstuff-NG ${KSTUFF_VERSION} + BackPork ${BP_VERSION}" \
+            --notes-file dist/notes.md
